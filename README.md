@@ -1,6 +1,6 @@
 # dada2_HPC
 
-The Fierer Lab's DADA2 amplicon pipeline, packaged as a single container that runs on CU Boulder's Alpine cluster (CURC), on a local computer with Docker, and on other systems.
+The Fierer Lab's DADA2 amplicon pipeline, packaged as a single container that runs on CU Boulder's Alpine cluster (CURC), on a laptop with Docker, and on other systems.
 
 - **ONT MinION** data (16S, ITS, trnL, CO1): in progress.
 - **Illumina** data: planned, as a setting in the same pipeline (`platform: Illumina`), based on the lab's existing Illumina DADA2 tutorial.
@@ -14,7 +14,7 @@ The Fierer Lab's DADA2 amplicon pipeline, packaged as a single container that ru
 | `container/` | Image definition (`Dockerfile`), pinned tool environments, R package list, self-test (`dada2-hpc-check`), scripts (`find_illumina_adapters.py`, `dada2hpc_readstats.py`) |
 | `R/` | `dada2hpc_helpers.R` (shared functions used by the tutorials and the batch pipeline), `dada2hpc_report.R` + `qc_report.Rmd` (end-of-run HTML report) |
 | `tutorials/` | Zymo 16S test (Version A: original pipeline; Version B: faster, same results), `compare_runs.R`, `test_learnerrors_nbases.R` |
-| `curc/` | `install_dada2_hpc.sh`: per-user install of the image on Alpine |
+| `curc/` | `install_dada2_hpc.sh`: per-user install of the image on Alpine; `zymo_test.sbatch`: Zymo test job (one `acpu` node) |
 | `.github/workflows/` | Builds the image and publishes it to `ghcr.io/fiererlab/dada2-hpc` |
 
 ## What's in the image
@@ -34,10 +34,18 @@ Tools sit at the paths the existing tutorials use (`/usr/local/bin/cutadapt`, `/
 
 ## Install on CURC Alpine
 
+The image is private (the org doesn't allow public packages), so each person logs in to GitHub's registry once per CURC account:
+
+1. On github.com: Settings → Developer settings → Personal access tokens → **Tokens (classic)** → Generate new token. Tick only `read:packages`.
+2. On a compute node:
+
 ```bash
-acompile --ntasks=4                         # Apptainer only exists on compute nodes
-bash curc/install_dada2_hpc.sh 0.1.0        # pulls into /projects/$USER/containers and self-tests
+acompile --ntasks=4                                                  # Apptainer only exists on compute nodes
+apptainer registry login --username YOUR_GITHUB_USERNAME docker://ghcr.io   # paste the token at the password prompt
+bash curc/install_dada2_hpc.sh 0.1.0                                 # pulls into /projects/$USER/containers and self-tests
 ```
+
+If the pull is still refused after logging in, your GitHub account needs Read access to the package: an admin adds you under the package page → Package settings → Manage access (or adds you to the fiererlab org). Never put the token in a file or in this repo.
 
 ## Use it (until the batch pipeline exists)
 
@@ -58,7 +66,7 @@ GitHub Actions builds the image whenever `container/`, `R/` or `tutorials/` chan
 git tag v0.1.0 && git push origin v0.1.0     # publishes ghcr.io/fiererlab/dada2-hpc:0.1.0 and :latest
 ```
 
-After the first publish, set the `dada2-hpc` package's visibility to **public** (organization → Packages → dada2-hpc → Package settings), so `apptainer pull` works without logging in.
+The package stays private; give lab members Read access under the package's Package settings → Manage access.
 
 Local build: `docker build -f container/Dockerfile -t dada2-hpc:dev .`
 
