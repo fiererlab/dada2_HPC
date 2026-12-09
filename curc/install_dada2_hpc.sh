@@ -53,19 +53,22 @@ if [[ -n "${SLURM_SCRATCH:-}" && -w "${SLURM_SCRATCH}" ]]; then
     echo "Unpacking on the node's local disk (${free_gb} GB free)."
   fi
 fi
+[[ ${APPTAINER_TMPDIR} == "${scratch}"* ]] && echo "Unpacking in ${APPTAINER_TMPDIR} (shared scratch; slower, but fine)."
 mkdir -p "${INSTALL_DIR}"
 
 if [[ -e ${sif} && ${version} != "latest" ]]; then
   echo "Already installed: ${sif}"
 else
   echo "Pulling ${REGISTRY_IMAGE}:${version} (several GB; takes a while) ..."
-  pull_log="${APPTAINER_TMPDIR}/pull_$$.log"
-  if ! apptainer pull --force "${sif}.partial" "docker://${REGISTRY_IMAGE}:${version}" 2>&1 | tee "${pull_log}"; then
+  # Output goes straight to the terminal (piping it would hide Apptainer's
+  # progress bars), so on failure the login help is shown for any error.
+  if ! apptainer pull --force "${sif}.partial" "docker://${REGISTRY_IMAGE}:${version}"; then
     rm -f "${sif}.partial"
-    if grep -qiE 'unauthorized|denied|auth token' "${pull_log}"; then
-      cat >&2 <<EOF
+    cat >&2 <<EOF
 
-ERROR: GitHub refused the download. The image is private, so you need to
+ERROR: the pull failed (see the message above).
+
+If it says "unauthorized" or "denied": the image is private, so you need to
 log in once with a GitHub token (one-time per CURC account):
 
   1. On github.com: Settings > Developer settings > Personal access tokens >
@@ -79,11 +82,8 @@ Still refused after logging in? Ask a lab admin to give your GitHub account
 Read access to the dada2-hpc package (package page > Package settings >
 Manage access), or to add you to the fiererlab org.
 EOF
-    fi
-    rm -f "${pull_log}"
     exit 1
   fi
-  rm -f "${pull_log}"
   mv "${sif}.partial" "${sif}"
 fi
 

@@ -39,6 +39,10 @@ WORK="${1:-/projects/${USER}/zymo_test}"
 SIF="${SIF:-/projects/${USER}/containers/dada2-hpc_current.sif}"
 VERSIONS="${VERSIONS:-A_baseline B_improved}"
 CORES="${SLURM_CPUS_PER_TASK}"
+# Scripts and tutorials: from your clone of the repo if it's there (so fixes
+# work before the image is rebuilt), otherwise from the image.
+REPO="${REPO:-/projects/${USER}/dada2_HPC}"
+if [[ -f "${REPO}/tutorials/compare_timings.R" ]]; then TUT="${REPO}/tutorials"; else TUT="/opt/dada2-hpc/tutorials"; fi
 
 [[ -d "${WORK}" ]] || { echo "No such folder: ${WORK}" >&2; exit 1; }
 [[ -f "${SIF}" ]]  || { echo "No image at ${SIF}; run curc/install_dada2_hpc.sh first" >&2; exit 1; }
@@ -61,15 +65,16 @@ run_in_image() {
     "${SIF}" "$@"
 }
 
-echo "Job ${SLURM_JOB_ID} on $(hostname): ${CORES} cores, $(( SLURM_MEM_PER_NODE / 1024 )) GB, started $(date)"
+echo "Job ${SLURM_JOB_ID} on $(hostname): ${CORES} cores, $(( ${SLURM_MEM_PER_NODE:-0} / 1024 )) GB, started $(date)"
 echo "CPU: $(lscpu | sed -n 's/^Model name: *//p')"
 echo "Image: ${SIF} -> $(readlink -f "${SIF}")"
+# shellcheck disable=SC2016  # expands inside the container, on purpose
 run_in_image sh -c 'echo "Image version: ${DADA2_HPC_VERSION:-unknown}"'
-echo "Folder: ${WORK}   Versions: ${VERSIONS}"
+echo "Folder: ${WORK}   Versions: ${VERSIONS}   Scripts: ${TUT}"
 
 for v in ${VERSIONS}; do
   rmd="dada2_ONT_16S_zymo_${v}.Rmd"
-  [[ -f "${rmd}" ]] || run_in_image cp "/opt/dada2-hpc/tutorials/${rmd}" .
+  [[ -f "${rmd}" ]] || run_in_image cp "${TUT}/${rmd}" .
   echo
   echo "=== Version ${v}: started $(date +%T)"
   t0=$(date +%s)
@@ -90,12 +95,12 @@ echo "################ Results ################"
 for v in ${VERSIONS}; do
   echo
   echo "--- Version ${v} vs the published tutorial"
-  run_in_image Rscript /opt/dada2-hpc/tutorials/compare_runs.R "output_${v:0:1}" --readme || true
+  run_in_image Rscript "${TUT}/compare_runs.R" "output_${v:0:1}" --readme || true
 done
 if [[ -d output_A && -d output_B ]]; then
   echo
   echo "--- Version A vs Version B"
-  run_in_image Rscript /opt/dada2-hpc/tutorials/compare_runs.R output_A output_B || true
+  run_in_image Rscript "${TUT}/compare_runs.R" output_A output_B || true
 fi
 
 echo
@@ -108,7 +113,7 @@ for v in A B; do
   [[ -f chunk_timings_output_${v}.tsv ]] && timing_args+=("curc_${v}=chunk_timings_output_${v}.tsv")
 done
 if (( ${#timing_args[@]} )); then
-  run_in_image Rscript /opt/dada2-hpc/tutorials/compare_timings.R "${timing_args[@]}" || true
+  run_in_image Rscript "${TUT}/compare_timings.R" "${timing_args[@]}" || true
 fi
 
 echo

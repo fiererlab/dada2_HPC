@@ -7,6 +7,7 @@ Two versions of the 16S tutorial for the Zymo community standard run, used to ch
 | `dada2_ONT_16S_zymo_A_baseline.Rmd` | Original pipeline + quality-of-life fixes (paths, threads, barcode file, automatic `.toml`, demux clean-up, primer checks for every sample). Same results as the original. |
 | `dada2_ONT_16S_zymo_B_improved.Rmd` | Same steps, faster: amplicon presets, one cutadapt run with `--times 3`, parallel samples, seqkit read counts, plus a quality-encoding fix (see the notes at the top of the file). |
 | `compare_runs.R` | Compares two runs by ASV sequence, counts, taxonomy and read tracking; or one run against the published numbers (`--readme`). |
+| `compare_timings.R` | Run time per chunk, side by side, from any number of `chunk_timings_*.tsv` files: `Rscript compare_timings.R local_B=old/chunk_timings_output_B.tsv curc_B=chunk_timings_output_B.tsv` |
 | `zymo_readme_baseline.tsv` | Read-tracking table from the published tutorial (dada2 1.32.0). |
 | `../R/dada2hpc_helpers.R` | Shared helper functions used by both Rmds (and later the batch pipeline). |
 
