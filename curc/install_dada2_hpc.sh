@@ -42,6 +42,17 @@ if ! mkdir -p "${scratch}/apptainer/cache" "${scratch}/apptainer/tmp" 2>/dev/nul
 fi
 export APPTAINER_CACHEDIR="${scratch}/apptainer/cache"
 export APPTAINER_TMPDIR="${scratch}/apptainer/tmp"
+# Unpacking the image writes ~15 GB of small files; the node's local disk
+# ($SLURM_SCRATCH, cleared when the job ends) is much faster for that than
+# the shared scratch filesystem. Use it if it has room.
+if [[ -n "${SLURM_SCRATCH:-}" && -w "${SLURM_SCRATCH}" ]]; then
+  free_gb=$(df -Pk "${SLURM_SCRATCH}" | awk 'NR==2 {print int($4/1048576)}')
+  if (( free_gb >= 25 )); then
+    export APPTAINER_TMPDIR="${SLURM_SCRATCH}/apptainer_tmp"
+    mkdir -p "${APPTAINER_TMPDIR}"
+    echo "Unpacking on the node's local disk (${free_gb} GB free)."
+  fi
+fi
 mkdir -p "${INSTALL_DIR}"
 
 if [[ -e ${sif} && ${version} != "latest" ]]; then
