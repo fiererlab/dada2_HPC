@@ -30,11 +30,19 @@ command -v apptainer >/dev/null 2>&1 \
 # CURC: Apptainer 1.5.2 needs this for pull/build to work.
 export APPTAINER_IGNORE_PROOT=1
 
-# Home directories are small; keep Apptainer's cache and temp files on scratch.
-scratch="${SCRATCHDIR:-/scratch/alpine/${USER}}"
+# Home directories are small; keep Apptainer's cache and temp files on your
+# own scratch folder. (On Alpine $SCRATCHDIR is the scratch root, not your
+# folder, so it's only used if it already points at a folder of yours.)
+scratch="/scratch/alpine/${USER}"
+if [[ -n "${SCRATCHDIR:-}" && "${SCRATCHDIR}" == *"${USER}"* ]]; then scratch="${SCRATCHDIR}"; fi
+if ! mkdir -p "${scratch}/apptainer/cache" "${scratch}/apptainer/tmp" 2>/dev/null; then
+  echo "Note: can't write to ${scratch}; using ${INSTALL_DIR} for Apptainer's cache instead."
+  scratch="${INSTALL_DIR}"
+  mkdir -p "${scratch}/apptainer/cache" "${scratch}/apptainer/tmp"
+fi
 export APPTAINER_CACHEDIR="${scratch}/apptainer/cache"
 export APPTAINER_TMPDIR="${scratch}/apptainer/tmp"
-mkdir -p "${APPTAINER_CACHEDIR}" "${APPTAINER_TMPDIR}" "${INSTALL_DIR}"
+mkdir -p "${INSTALL_DIR}"
 
 if [[ -e ${sif} && ${version} != "latest" ]]; then
   echo "Already installed: ${sif}"
