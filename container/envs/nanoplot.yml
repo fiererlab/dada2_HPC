@@ -1,0 +1,25 @@
+# Dependencies for NanoPlot 1.44.0 (released 2024-10-18), which is installed
+# from PyPI with --no-deps in the Dockerfile (it isn't on bioconda).
+# Versions are pinned to what was current in late 2024, so NanoPlot behaves
+# as it did on the old server (newer pandas 3 / numpy 2 have breaking changes).
+# python-kaleido 0.2.1 bundles its own headless browser, so no Chrome is
+# needed (the pipeline uses --no_static anyway).
+name: nanoplot
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - python=3.11
+  - pip
+  - nanoget=1.19.3
+  - nanomath=1.4.0
+  - numpy=1.26
+  - pandas=2.2
+  - scipy=1.14
+  - pyarrow=17
+  - pysam=0.22
+  - biopython=1.84
+  - python-dateutil=2.9
+  - plotly=5.24
+  - python-kaleido=0.2.1
+  - libpng

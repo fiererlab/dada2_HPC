@@ -1,0 +1,617 @@
+---
+title: "dada2 ONT 16S, Zymo tutorial: Version A (baseline)"
+output:
+  github_document: default
+params:
+  work_dir: "/home/rstudio/zymo"
+  out_name: "output_A"
+---
+
+<!--
+Version A: the original tutorial pipeline, with only the changes needed to
+run it in the dada2-hpc container plus quality-of-life fixes. None of these
+change results:
+
+  - One settings chunk for all paths and parameters (no paths elsewhere)
+  - Tool paths for the container
+  - Thread count from Slurm or the machine, instead of 16 everywhere
+  - Barcode file: .xlsx or .csv, with or without headers, validated
+  - Dorado .toml: last_index set automatically from the barcode file
+  - Demux clean-up by file name (not "delete the last file")
+  - Primer checks loop over every sample (fixes the [[108]] crash)
+  - Run info (versions + parameters) saved with the results
+
+Parameters are the values from the published Zymo tutorial (README), so the
+output can be compared with it. Version B runs the same steps faster and
+should give identical results.
+
+GUI: open in RStudio and run chunk by chunk.
+Batch: rmarkdown::render("dada2_ONT_16S_zymo_A_baseline.Rmd",
+                         params = list(work_dir = "/path/to/folder"))
+-->
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(eval = TRUE, include = TRUE, warning = FALSE, message = FALSE,
+                      collapse = TRUE, dpi = 300, fig.dim = c(9, 9),
+                      out.width = '98%', out.height = '98%', dev = 'png',
+                      fig.path = 'figure_A/')
+# Per-chunk timing (recorded when the Rmd is rendered, e.g. in batch mode):
+# writes chunk_timings_<out_name>.tsv next to the Rmd.
+.timing_file <- file.path(getwd(), paste0("chunk_timings_",
+                         if (exists("params")) params$out_name else "interactive", ".tsv"))
+writeLines("chunk\tstarted\tseconds", .timing_file)
+knitr::knit_hooks$set(timeit = function(before, options) {
+  if (before) {
+    .chunk_t0 <<- Sys.time()
+  } else {
+    secs <- as.numeric(difftime(Sys.time(), .chunk_t0, units = "secs"))
+    cat(sprintf("%s\t%s\t%.1f\n", options$label, format(.chunk_t0, "%H:%M:%S"), secs),
+        file = .timing_file, append = TRUE)
+  }
+  invisible(NULL)
+})
+knitr::opts_chunk$set(timeit = TRUE)
+```
+
+## Settings: the only chunk you should need to edit
+
+```{r settings}
+# Running chunks by hand in RStudio doesn't always create `params`; fall back to defaults
+if (!exists("params")) params <- list(work_dir = "/home/rstudio/zymo", out_name = "output_A")
+
+work.fp       <- params$work_dir                                       # folder holding the inputs
+data.fp       <- file.path(work.fp, "sup_calls.fastq.gz")             # SUP basecalls, one file
+barcode.file  <- file.path(work.fp, "barcode_map.xlsx")               # .xlsx or .csv; barcode + sample ID
+toml.template <- file.path(work.fp, "barcode_arrangement_16S.toml")   # last_index is set automatically
+silva.train   <- file.path(work.fp, "silva_nr99_v138.1_train_set.fa.gz")
+silva.species <- file.path(work.fp, "silva_species_assignment_v138.1.fa.gz")
+project.fp    <- file.path(work.fp, params$out_name)                  # all output goes here
+
+# Primers (16S: 515f / 806Br)
+FWD <- "GTGYCAGCMGCCGCGGTAA"
+REV <- "GGACTACNVGGGTWTCTAAT"
+
+# Filtering parameters: published Zymo tutorial values
+chopper_minq   <- 30
+chopper_minlen <- 250
+chopper_maxlen <- 400
+filt_maxEE     <- 2
+filt_maxLen    <- 257
+filt_minLen    <- 250
+species_n      <- 1e5
+
+# Helper functions (shared with Version B and the batch pipeline)
+helpers <- c(file.path(work.fp, "dada2hpc_helpers.R"), "/opt/dada2-hpc/R/dada2hpc_helpers.R")
+source(helpers[file.exists(helpers)][1])
+
+threads <- dada2hpc_threads()   # Slurm allocation, or all cores
+threads
+```
+
+```{r packages}
+library(dada2); packageVersion("dada2")
+library(ShortRead); packageVersion("ShortRead")
+library(dplyr); packageVersion("dplyr")
+library(tidyr); packageVersion("tidyr")
+library(Hmisc); packageVersion("Hmisc")
+library(ggplot2); packageVersion("ggplot2")
+library(plotly); packageVersion("plotly")
+library(rlang); packageVersion("rlang")
+library(R.utils); packageVersion("R.utils")
+library(tibble); packageVersion("tibble")
+library(readxl); packageVersion("readxl")
+library(writexl); packageVersion("writexl")
+```
+
+```{r tools}
+# Tool paths inside the dada2-hpc container
+python   <- "/usr/bin/python3"
+dorado   <- "/opt/dorado/bin/dorado"
+NanoPlot <- "/usr/local/bin/NanoPlot"
+chopper  <- "/usr/local/bin/chopper"
+cutadapt <- "/usr/local/bin/cutadapt"
+find_adapters.py <- "/opt/dada2-hpc/scripts/find_illumina_adapters.py"
+system2(python, "--version"); system2(dorado, "--version"); system2(NanoPlot, "--version")
+system2(chopper, "--version"); system2(cutadapt, "--version")
+
+for (f in c(data.fp, barcode.file, toml.template, silva.train, silva.species)) {
+  if (!file.exists(f)) stop("Missing input: ", f)
+}
+```
+
+```{r directories}
+if (!dir.exists(project.fp)) dir.create(project.fp, recursive = TRUE)
+Qstart.fp    <- file.path(project.fp, "Qstart")
+Qchopper.fp  <- file.path(project.fp, "Qchopper")
+QfiltN.fp    <- file.path(project.fp, "QfiltN")
+Qcut.fp      <- file.path(project.fp, "Qcut")
+Qfiltered.fp <- file.path(project.fp, "Qfiltered")
+preprocess.fp <- file.path(project.fp, "01_preprocess")
+    reorient.fp <- file.path(preprocess.fp, "reorient")
+    demux.fp    <- file.path(preprocess.fp, "demux")
+    chopper.fp  <- file.path(preprocess.fp, "chopper")
+    filtN.fp    <- file.path(preprocess.fp, "filtN")
+    trimmed.fp  <- file.path(preprocess.fp, "trimmed")
+    trimmed2.fp <- file.path(preprocess.fp, "trimmed2")
+    trimmed3.fp <- file.path(preprocess.fp, "trimmed3")
+filter.fp <- file.path(project.fp, "02_filter")
+table.fp  <- file.path(project.fp, "03_tabletax")
+```
+
+## Pre-processing
+
+### Starting quality
+
+```{r nanoplot_start}
+args <- c("-t", threads, "--fastq", shQuote(data.fp), "-o", shQuote(Qstart.fp), "--no_static", "--plots", "dot")
+system2(NanoPlot, args = args)
+stats_start <- read.delim(file.path(Qstart.fp, "NanoStats.txt"))
+head(stats_start, n = 8)
+```
+
+### Adapters
+
+```{r find_adapters}
+args <- c(find_adapters.py,
+          "--fastq_file", shQuote(data.fp),
+          "--query", "AATGATACGGCGACCACCGAGATCTACAC ATCTCGTATGCCGTCTTCTGCTTG GTGTAGATCTCGGTGGTCGCCGTATCATT CAAGCAGAAGACGGCATACGAGAT",
+          "--results", shQuote(file.path(project.fp, "results.txt")),
+          "--output_histograms", shQuote(file.path(project.fp, "output")))
+system2(python, args = args)
+```
+
+### Reorient reads and trim outer adapters (16S)
+
+```{r reorient}
+fnF <- data.fp
+if (!dir.exists(reorient.fp)) dir.create(reorient.fp, recursive = TRUE)
+fnF.reorient <- file.path(reorient.fp, basename(fnF))
+
+adapter <- paste0("'", "NNNNNNNNNNNNTATGGTAATTGTGTGYCAGCMGCCGCGGTAA;min_overlap=43...ATTAGAWACCCBNGTAGTCCGGCTGGCTGACT;min_overlap=32", "'")
+R1.flags <- paste("-g", adapter, "-e", 0.2)
+system2(cutadapt, args = c(R1.flags,
+                           "--action=retain",
+                           "--buffer-size=1000000000",
+                           paste0("--cores=", threads),
+                           "--revcomp",
+                           "-o", shQuote(fnF.reorient),
+                           shQuote(fnF),
+                           ">", shQuote(file.path(project.fp, "cutadapt_reorient.log"))))
+# Summary: share of reads with adapters (should be > 70%) and reverse-complemented (about half)
+cat(grep("Reads with adapters|Reverse-complemented", readLines(file.path(project.fp, "cutadapt_reorient.log")), value = TRUE), sep = "\n")
+```
+
+### Demultiplex reads
+
+```{r demux}
+# Barcode file -> barcodes.fasta + barcode_map.xlsx (same files as before)
+mf <- read_barcode_map(barcode.file)
+demux_files_out <- write_demux_files(mf, project.fp)
+barcodes.fp <- demux_files_out$fasta
+
+# Arrangement .toml with last_index matching the barcode file
+toml.fp <- write_arrangement_toml_from_template(toml.template, nrow(mf),
+                                                file.path(project.fp, "barcode_arrangement.toml"))
+
+dorado.flags <- c("demux", shQuote(fnF.reorient),
+                  "--output-dir", shQuote(demux.fp),
+                  "--threads", threads,
+                  "--verbose",
+                  "--emit-fastq",
+                  "--no-trim",
+                  "--barcode-arrangement", shQuote(toml.fp),
+                  "--barcode-sequences", shQuote(barcodes.fp))
+system2(dorado, args = dorado.flags)
+```
+
+```{r demux_cleanup}
+# Rename to BC001.fastq ... by barcode number; delete unclassified reads
+demux_out <- collect_demux_files(demux.fp, n_barcodes = nrow(mf))
+system2("gzip", shQuote(demux_out))
+fnFs <- sort(list.files(demux.fp, pattern = "\\.fastq\\.gz$", full.names = TRUE))
+fnFs
+```
+
+### Length and quality pre-filter (chopper)
+
+```{r chopper}
+if (!dir.exists(chopper.fp)) dir.create(chopper.fp)
+fnFs.chopper <- file.path(chopper.fp, basename(fnFs))
+fnFs.chopper <- sub("\\.gz$", "", fnFs.chopper)  # chopper output is uncompressed
+
+for (i in seq_along(fnFs)) {
+  system2(chopper,
+          args = c("-i", shQuote(fnFs[i]),
+                   "-t", threads,
+                   "-q", chopper_minq,
+                   "--minlength", chopper_minlen,
+                   "--maxlength", chopper_maxlen),
+          stdout = fnFs.chopper[i])
+}
+for (i in seq_along(fnFs)) {
+  gzip(filename = fnFs.chopper[i], destname = paste0(fnFs.chopper[i], ".gz"), overwrite = TRUE)
+}
+fnFs.chopper <- file.path(chopper.fp, basename(fnFs))
+
+args <- c("-t", threads, "--fastq", paste0(shQuote(chopper.fp), "/*.fastq.gz"), "-o", shQuote(Qchopper.fp), "--no_static", "--plots", "dot")
+system2(NanoPlot, args = args)
+stats_chopper <- read.delim(file.path(Qchopper.fp, "NanoStats.txt"))
+head(stats_chopper, n = 8)
+```
+
+### Remove reads with Ns
+
+```{r filtN}
+if (!dir.exists(filtN.fp)) dir.create(filtN.fp)
+fnFs.filtN <- file.path(filtN.fp, basename(fnFs))
+filterAndTrim(fnFs.chopper, fnFs.filtN, maxN = 0, multithread = threads)
+
+args <- c("-t", threads, "--fastq", paste0(shQuote(filtN.fp), "/*.fastq.gz"), "-o", shQuote(QfiltN.fp), "--no_static", "--plots", "dot")
+system2(NanoPlot, args = args)
+stats_filtN <- read.delim(file.path(QfiltN.fp, "NanoStats.txt"))
+head(stats_filtN, n = 8)
+```
+
+### Primer checks and removal
+
+```{r primer_functions}
+allOrients <- function(primer) {
+  require(Biostrings)
+  dna <- DNAString(primer)
+  orients <- c(Forward = dna, Complement = complement(dna), Reverse = reverse(dna),
+               RevComp = reverseComplement(dna))
+  return(sapply(orients, toString))
+}
+FWD.orients <- allOrients(FWD)
+REV.orients <- allOrients(REV)
+FWD.orients
+REV.orients
+
+primerHits <- function(primer, fn) {
+  nhits <- vcountPattern(primer, sread(readFastq(fn)), fixed = FALSE)
+  return(sum(nhits > 0))
+}
+
+# Same table as the tutorial's rbind() blocks, for every sample
+primer_check <- function(files) {
+  for (fn in files) {
+    cat("\n", basename(fn), "\n")
+    print(rbind(FWD.ForwardReads = sapply(FWD.orients, primerHits, fn = fn),
+                REV.ForwardReads = sapply(REV.orients, primerHits, fn = fn)))
+  }
+}
+```
+
+```{r primer_check_before}
+primer_check(fnFs.filtN)
+```
+
+```{r cutadapt_1}
+if (!dir.exists(trimmed.fp)) dir.create(trimmed.fp)
+fnFs.cut <- file.path(trimmed.fp, basename(fnFs.filtN))
+FWD.RC <- dada2:::rc(FWD)
+REV.RC <- dada2:::rc(REV)
+R1.flags <- paste("-g", FWD, "-a", REV.RC, "--minimum-length 50")   # 16S
+
+for (i in seq_along(fnFs)) {
+  system2(cutadapt, args = c(R1.flags, paste0("--cores=", threads),
+                             "-o", shQuote(fnFs.cut[i]), shQuote(fnFs.filtN[i])))
+}
+primer_check(fnFs.cut)
+```
+
+```{r cutadapt_2}
+if (!dir.exists(trimmed2.fp)) dir.create(trimmed2.fp)
+fnFs.cut2 <- file.path(trimmed2.fp, basename(fnFs.filtN))
+for (i in seq_along(fnFs)) {
+  system2(cutadapt, args = c(R1.flags, paste0("--cores=", threads),
+                             "-o", shQuote(fnFs.cut2[i]), shQuote(fnFs.cut[i])))
+}
+primer_check(fnFs.cut2)
+```
+
+```{r cutadapt_3}
+if (!dir.exists(trimmed3.fp)) dir.create(trimmed3.fp)
+fnFs.cut3 <- file.path(trimmed3.fp, basename(fnFs.filtN))
+for (i in seq_along(fnFs)) {
+  system2(cutadapt, args = c(R1.flags, paste0("--cores=", threads),
+                             "-o", shQuote(fnFs.cut3[i]), shQuote(fnFs.cut2[i])))
+}
+primer_check(fnFs.cut3)
+
+unlink(trimmed.fp, recursive = TRUE)
+unlink(trimmed2.fp, recursive = TRUE)
+
+args <- c("-t", threads, "--fastq", paste0(shQuote(trimmed3.fp), "/*.fastq.gz"), "-o", shQuote(Qcut.fp), "--no_static", "--plots", "dot")
+system2(NanoPlot, args = args)
+stats_cut <- read.delim(file.path(Qcut.fp, "NanoStats.txt"))
+head(stats_cut, n = 8)
+```
+
+## DADA2
+
+```{r move_to_filter}
+dir.create(filter.fp, showWarnings = FALSE)
+subF.fp <- file.path(filter.fp, "preprocessed_F")
+dir.create(subF.fp, showWarnings = FALSE)
+
+# Samples whose files are still there (some can drop out)
+fnFs.cut3 <- fnFs.cut3[file.exists(fnFs.cut3)]
+length(fnFs.cut3)
+fnFs.Q <- file.path(subF.fp, basename(fnFs.cut3))
+file.rename(from = fnFs.cut3, to = fnFs.Q)
+
+filtpathF <- file.path(subF.fp, "filtered")
+fastqFs <- sort(list.files(subF.fp, pattern = "fastq.gz"))
+```
+
+### Quality profiles
+
+```{r quality_profiles}
+if (length(fastqFs) <= 20) {
+  fwd_qual_plots <- plotQualityProfile(file.path(subF.fp, fastqFs))
+} else {
+  rand_samples <- sample(size = 20, 1:length(fastqFs))
+  fwd_qual_plots <- plotQualityProfile(file.path(subF.fp, fastqFs[rand_samples]))
+}
+fwd_qual_plots
+saveRDS(fwd_qual_plots, file.path(filter.fp, "fwd_qual_plots.rds"))
+ggsave(plot = fwd_qual_plots, filename = file.path(filter.fp, "fwd_qual_plots.png"),
+       width = 10, height = 10, dpi = "retina")
+```
+
+### Filter and trim
+
+```{r filter}
+filt_out <- filterAndTrim(fwd = file.path(subF.fp, fastqFs),
+                          filt = file.path(filtpathF, fastqFs),
+                          maxEE = filt_maxEE,
+                          maxLen = filt_maxLen,
+                          minLen = filt_minLen,
+                          rm.phix = TRUE,
+                          compress = TRUE,
+                          verbose = TRUE,
+                          multithread = threads)
+filt_out
+
+filt_out %>%
+  data.frame() %>%
+  mutate(Samples = rownames(.), percent_kept = 100 * (reads.out / reads.in)) %>%
+  select(Samples, everything()) %>%
+  summarise(min_remaining = paste0(round(min(percent_kept), 2), "%"),
+            median_remaining = paste0(round(median(percent_kept), 2), "%"),
+            mean_remaining = paste0(round(mean(percent_kept), 2), "%"),
+            max_remaining = paste0(round(max(percent_kept), 2), "%"))
+
+args <- c("-t", threads, "--fastq", paste0(shQuote(filtpathF), "/*.fastq.gz"), "-o", shQuote(Qfiltered.fp), "--no_static", "--plots", "dot")
+system2(NanoPlot, args = args)
+stats_filtered <- read.delim(file.path(Qfiltered.fp, "NanoStats.txt"))
+head(stats_filtered, n = 8)
+```
+
+```{r quality_profiles_filtered}
+if (length(fastqFs) <= 20) {
+  remaining_samplesF <- fastqFs[which(fastqFs %in% list.files(filtpathF))]
+} else {
+  remaining_samplesF <- fastqFs[rand_samples][which(fastqFs[rand_samples] %in% list.files(filtpathF))]
+}
+fwd_qual_plots_filt <- plotQualityProfile(file.path(filtpathF, remaining_samplesF))
+fwd_qual_plots_filt
+saveRDS(fwd_qual_plots_filt, file.path(filter.fp, "fwd_qual_plots_filt.rds"))
+ggsave(plot = fwd_qual_plots_filt, filename = file.path(filter.fp, "fwd_qual_plots_filt.png"),
+       width = 10, height = 10, dpi = "retina")
+```
+
+### Error rates
+
+```{r learn_errors}
+filtFs <- list.files(filtpathF, pattern = "fastq.gz", full.names = TRUE)
+sample.names <- gsub(".fastq.gz", "", basename(filtFs))
+names(filtFs) <- sample.names
+
+set.seed(100)
+errF <- learnErrors(filtFs, nbases = 1e8, multithread = threads, randomize = TRUE)
+errF_plot <- plotErrors(errF, nominalQ = TRUE)
+errF_plot
+saveRDS(errF, file.path(filtpathF, "errF.rds"))
+saveRDS(errF_plot, file.path(filtpathF, "errF_plot.rds"))
+```
+
+### Sample inference (not pooled)
+
+```{r dada}
+ddF <- vector("list", length(sample.names))
+names(ddF) <- sample.names
+for (sam in sample.names) {
+  cat("Processing:", sam, "\n")
+  derepF <- derepFastq(filtFs[[sam]])
+  # Very small samples can carry invalid quality values; clamp them (no effect otherwise)
+  if (length(derepF$map) < 10) derepF$quals <- pmax(derepF$quals, 1)
+  ddF[[sam]] <- dada(derepF, err = errF, multithread = threads)
+}
+rm(derepF)
+
+seqtab <- makeSequenceTable(ddF)
+dir.create(table.fp, showWarnings = FALSE)
+saveRDS(seqtab, file.path(table.fp, "seqtab.rds"))
+```
+
+### Chimeras and taxonomy
+
+```{r chimeras}
+st.all <- readRDS(file.path(table.fp, "seqtab.rds"))
+seqtab.nochim <- removeBimeraDenovo(st.all, method = "consensus", multithread = threads)
+100 * sum(seqtab.nochim) / sum(seqtab)   # README: 83.69
+ncol(st.all)                             # README: 295
+ncol(st.all) - ncol(seqtab.nochim)       # README: 281
+ncol(seqtab.nochim)                      # README: 14
+```
+
+```{r taxonomy}
+tax <- assignTaxonomy(seqs = seqtab.nochim,
+                      refFasta = silva.train,
+                      minBoot = 50,
+                      tryRC = TRUE,
+                      outputBootstraps = FALSE,
+                      taxLevels = c("Kingdom", "Phylum", "Class", "Order", "Family", "Genus"),
+                      multithread = threads,
+                      verbose = FALSE)
+tax <- addSpecies(taxtab = tax,
+                  refFasta = silva.species,
+                  allowMultiple = FALSE,
+                  tryRC = TRUE,
+                  n = species_n,
+                  verbose = FALSE)
+saveRDS(seqtab.nochim, file.path(table.fp, "seqtab_final.rds"))
+saveRDS(tax, file.path(table.fp, "tax_final.rds"))
+```
+
+### Output files
+
+```{r outputs}
+seqtab.t <- as.data.frame(t(seqtab.nochim))
+rep_set_ASVs <- as.data.frame(rownames(seqtab.t))
+rep_set_ASVs <- mutate(rep_set_ASVs, ASV_ID = 1:n())
+rep_set_ASVs$ASV_ID <- sub("^", "ASV_", rep_set_ASVs$ASV_ID)
+rep_set_ASVs$ASV <- rep_set_ASVs$`rownames(seqtab.t)`
+rep_set_ASVs$`rownames(seqtab.t)` <- NULL
+rownames(seqtab.t) <- rep_set_ASVs$ASV_ID
+
+taxonomy <- as.data.frame(tax)
+taxonomy$ASV <- as.factor(rownames(taxonomy))
+taxonomy <- merge(rep_set_ASVs, taxonomy, by = "ASV")
+rownames(taxonomy) <- taxonomy$ASV_ID
+taxonomy_for_mctoolsr <- unite(taxonomy, "taxonomy",
+                               c("Kingdom", "Phylum", "Class", "Order", "Family", "Genus", "Species", "ASV_ID"),
+                               sep = ";")
+
+writeRepSetFasta <- function(data, filename) {
+  fastaLines <- c()
+  for (rowNum in 1:nrow(data)) {
+    fastaLines <- c(fastaLines, as.character(paste(">", data[rowNum, "name"], sep = "")))
+    fastaLines <- c(fastaLines, as.character(data[rowNum, "seq"]))
+  }
+  fileConn <- file(filename)
+  writeLines(fastaLines, fileConn)
+  close(fileConn)
+}
+taxonomy_for_fasta <- taxonomy %>%
+  unite("TaxString", c("Kingdom", "Phylum", "Class", "Order", "Family", "Genus", "Species", "ASV_ID"),
+        sep = ";", remove = FALSE) %>%
+  unite("name", c("ASV_ID", "TaxString"), sep = " ", remove = TRUE) %>%
+  select(ASV, name) %>%
+  rename(seq = ASV)
+writeRepSetFasta(taxonomy_for_fasta, file.path(table.fp, "repset.fasta"))
+
+seqtab_wTax <- merge(seqtab.t, taxonomy_for_mctoolsr, by = 0)
+seqtab_wTax$ASV <- NULL
+out_fp <- file.path(table.fp, "seqtab_wTax_mctoolsr.txt")
+names(seqtab_wTax)[1] <- "#ASV_ID"
+write("#Exported for mctoolsr", out_fp)
+suppressWarnings(write.table(seqtab_wTax, out_fp, sep = "\t", row.names = FALSE, append = TRUE))
+
+write.table(seqtab.t, file = file.path(table.fp, "seqtab_final.txt"), sep = "\t", row.names = TRUE, col.names = NA)
+write.table(tax, file = file.path(table.fp, "tax_final.txt"), sep = "\t", row.names = TRUE, col.names = NA)
+```
+
+## Reads through the pipeline
+
+```{r tracking}
+getN <- function(x) sum(getUniques(x))
+count_dir <- function(dir, label) {
+  fs <- sort(list.files(dir, pattern = ".fastq.gz", full.names = TRUE))
+  out <- data.frame(Sample = gsub(".fastq.gz", "", basename(fs)),
+                    n = vapply(fs, function(f) length(readFastq(f)), numeric(1)))
+  names(out)[2] <- label
+  out
+}
+demux_track   <- count_dir(demux.fp, "demux")
+chopper_track <- count_dir(chopper.fp, "chopper")
+filtN_track   <- count_dir(filtN.fp, "filtN")
+
+filt_out_track <- filt_out %>%
+  data.frame() %>%
+  mutate(Sample = gsub(".fastq.gz", "", rownames(.))) %>%
+  rename(cutadapt = reads.in, filtered = reads.out) %>%
+  remove_rownames() %>%
+  column_to_rownames(var = "Sample") %>%
+  mutate(Sample = rownames(.))
+ddF_track  <- data.frame(denoised = sapply(ddF[sample.names], getN)) %>% mutate(Sample = row.names(.))
+chim_track <- data.frame(nonchim = rowSums(seqtab.nochim)) %>% mutate(Sample = row.names(.))
+
+track <- left_join(demux_track, chopper_track, by = "Sample") %>%
+  left_join(filtN_track, by = "Sample") %>%
+  left_join(filt_out_track, by = "Sample") %>%
+  left_join(ddF_track, by = "Sample") %>%
+  left_join(chim_track, by = "Sample") %>%
+  replace(., is.na(.), 0) %>%
+  column_to_rownames(var = "Sample") %>%
+  mutate(Sample = rownames(.)) %>%
+  select(Sample, everything())
+track
+
+track_pct <- track %>%
+  mutate(chopper_pct   = ifelse(filtered == 0, 0, 100 * (chopper / demux)),
+         filtN_pct     = ifelse(filtered == 0, 0, 100 * (filtN / chopper)),
+         cutadapt_pct  = ifelse(filtered == 0, 0, 100 * (cutadapt / filtN)),
+         filtered_pct  = ifelse(filtered == 0, 0, 100 * (filtered / cutadapt)),
+         denoisedF_pct = ifelse(denoised == 0, 0, 100 * (denoised / filtered)),
+         nonchim_pct   = ifelse(nonchim == 0, 0, 100 * (nonchim / denoised)),
+         total_pct     = ifelse(nonchim == 0, 0, 100 * nonchim / demux)) %>%
+  select(Sample, ends_with("_pct"))
+track_pct_avg <- track_pct %>% summarize_at(vars(ends_with("_pct")), list(avg = mean))
+track_pct_med <- track_pct %>% summarize_at(vars(ends_with("_pct")), list(med = stats::median))
+track_pct_avg
+track_pct_med
+
+track_plot <- track %>%
+  gather(key = "Step", value = "Reads", -Sample) %>%
+  mutate(Step = factor(Step, levels = c("demux", "chopper", "filtN", "cutadapt", "filtered", "denoised", "nonchim"))) %>%
+  ggplot(aes(x = Step, y = Reads)) +
+  geom_line(aes(group = Sample), alpha = 0.2) +
+  geom_point(alpha = 0.5, position = position_jitter(width = 0)) +
+  stat_summary(fun = median, geom = "line", group = 1, color = "steelblue", linewidth = 1, alpha = 0.5) +
+  stat_summary(fun = median, geom = "point", group = 1, color = "steelblue", size = 2, alpha = 0.5) +
+  stat_summary(fun.data = median_hilow, fun.args = list(conf.int = 0.5),
+               geom = "ribbon", group = 1, fill = "steelblue", alpha = 0.2) +
+  geom_label(data = t(track_pct_avg[1:6]) %>% data.frame() %>%
+               rename(Percent = 1) %>%
+               mutate(Step = c("chopper", "filtN", "cutadapt", "filtered", "denoised", "nonchim"),
+                      Percent = paste(round(Percent, 2), "%")),
+             aes(label = Percent), y = 1.1 * max(track[, 2])) +
+  geom_label(data = track_pct_avg[7] %>% data.frame() %>% rename(total = 1),
+             aes(label = paste("Total\nRemaining:\n", round(track_pct_avg[1, 7], 2), "%")),
+             y = mean(track[, 8]), x = 8) +
+  expand_limits(y = 1.1 * max(track[, 2]), x = 9) +
+  theme_classic()
+track_plot
+
+ggsave(plot = track_plot, filename = file.path(project.fp, "tracking_reads_summary_plot.png"),
+       width = 8, height = 6, dpi = "retina")
+saveRDS(track, file.path(project.fp, "tracking_reads.rds"))
+saveRDS(track_pct, file.path(project.fp, "tracking_reads_percentage.rds"))
+saveRDS(track_plot, file.path(project.fp, "tracking_reads_summary_plot.rds"))
+```
+
+```{r run_info}
+write_run_info(file.path(project.fp, "run_info.txt"),
+               params = list(version = "A (baseline)", threads = threads,
+                             chopper_minq = chopper_minq, chopper_minlen = chopper_minlen,
+                             chopper_maxlen = chopper_maxlen, filt_maxEE = filt_maxEE,
+                             filt_maxLen = filt_maxLen, filt_minLen = filt_minLen,
+                             species_n = species_n, FWD = FWD, REV = REV,
+                             silva_train = basename(silva.train), silva_species = basename(silva.species)),
+               tools = list(cutadapt = cutadapt, chopper = chopper, NanoPlot = NanoPlot, dorado = dorado))
+sessionInfo()
+```
+
+## Run report
+
+```{r report}
+# End-of-run QC report (replaces NanoPlot): <output folder>/dada2_report.html
+# Runs in its own R process (a report can't be rendered inside this document's render)
+report_script <- c(file.path(work.fp, "dada2hpc_report.R"), "/opt/dada2-hpc/R/dada2hpc_report.R")
+status <- system2("Rscript", c(shQuote(report_script[file.exists(report_script)][1]),
+                               shQuote(project.fp), "--threads", threads))
+if (status != 0) warning("The run report could not be created; the pipeline results are unaffected.")
+```

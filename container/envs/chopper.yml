@@ -1,0 +1,6 @@
+name: chopper
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - chopper=0.8.0

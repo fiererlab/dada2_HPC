@@ -1,0 +1,326 @@
+---
+title: "DADA2 ONT run report"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 2
+    theme: flatly
+    df_print: kable
+    mathjax: null
+params:
+  data_file: ""
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE,
+                      fig.width = 10, fig.height = 5, dpi = 110, out.width = "100%")
+suppressPackageStartupMessages({library(ggplot2); library(dplyr); library(tidyr)})
+d <- readRDS(params$data_file)
+
+stage_labels <- c(raw = "Raw input", reoriented = "Reoriented", demux = "Demultiplexed",
+                  chopper = "After chopper", filtN = "After N filter",
+                  primer_trimmed = "Primers removed", filtered = "After filterAndTrim")
+lab <- function(s) factor(stage_labels[s], levels = stage_labels[d$stage_order])
+pr <- d$info$params
+num <- function(x) suppressWarnings(as.numeric(x))
+# a run setting from run_info.txt, NA if missing
+getp <- function(k) { v <- pr[[k]]; if (is.null(v)) NA_real_ else num(v) }
+fmt <- function(x, digits = 0) formatC(x, format = "f", big.mark = ",", digits = digits)
+pct <- function(x) ifelse(is.na(x), "", sprintf("%.1f%%", x))
+
+sample_ids <- if (!is.null(d$barcodes)) setNames(as.character(d$barcodes$sampleID), d$barcodes$barcodeID) else character(0)
+sid <- function(bc) ifelse(bc %in% names(sample_ids), paste0(bc, " (", sample_ids[bc], ")"), bc)
+is_ntc <- function(bc) bc %in% names(sample_ids) &
+  grepl("NTC|blank|negative|no.?template|neg.?ctrl", sample_ids[bc], ignore.case = TRUE)
+
+theme_set(theme_minimal(base_size = 12) +
+          theme(panel.grid.minor = element_blank(), strip.text = element_text(face = "bold"),
+                plot.title.position = "plot"))
+# weighted quantile from histogram counts
+wq <- function(x, w, p) { o <- order(x); x[o][which(cumsum(w[o]) >= p * sum(w))[1]] }
+# a plain-text note in the page (instead of a grey code box)
+note <- function(x) knitr::asis_output(paste0("<p class='note'>", x, "</p>"))
+ink <- "#2C3E50"; accent <- "#E67E22"; muted <- "#95A5A6"
+```
+
+<style>
+.lead-box { background:#f4f6f7; border-left:4px solid #2C3E50; padding:10px 16px; margin:8px 0 18px 0; }
+.lead-box b { color:#2C3E50; }
+table { font-size: 0.9em; }
+.flag { color:#C0392B; font-weight:bold; }
+.note { color:#7F8C8D; font-style:italic; }
+</style>
+
+```{r overview-values}
+tot <- d$per_sample %>% group_by(stage) %>%
+  summarise(reads = sum(reads), bases = sum(as.numeric(bases)),
+            mean_q = sum(mean_q * reads, na.rm = TRUE) / sum(reads[!is.na(mean_q)]),
+            .groups = "drop") %>%
+  mutate(stage = factor(stage, levels = d$stage_order)) %>% arrange(stage)
+first_reads <- tot$reads[1]
+last_reads  <- tot$reads[nrow(tot)]
+n_samples <- length(unique(d$per_sample$name[d$per_sample$stage == "demux"]))
+total_secs <- if (!is.null(d$timings)) sum(d$timings$seconds) else NA
+n_asv <- if (!is.null(d$seqtab_final)) ncol(d$seqtab_final) else NA
+```
+
+<div class="lead-box">
+**Run folder:** `r d$project_dir`<br>
+**Report created:** `r d$created`<br>
+**Samples:** `r n_samples` &nbsp;&middot;&nbsp;
+**Reads:** `r fmt(first_reads)` in (`r stage_labels[as.character(tot$stage[1])]`) → `r fmt(last_reads)` after the last read step (`r stage_labels[as.character(tot$stage[nrow(tot)])]`)
+`r if (!is.na(n_asv)) paste0(" &nbsp;&middot;&nbsp; <b>ASVs:</b> ", n_asv) else ""`
+`r if (!is.na(total_secs)) paste0(" &nbsp;&middot;&nbsp; <b>Run time:</b> ", sprintf("%d min %d s", total_secs %/% 60, round(total_secs %% 60))) else ""`
+</div>
+
+# Reads and bases at each step
+
+```{r step-table}
+step <- d$per_sample %>%
+  group_by(stage) %>%
+  summarise(Reads = sum(reads), Bases = sum(as.numeric(bases)),
+            `Mean length` = sum(mean_length * reads) / sum(reads),
+            `Mean Q` = sum(mean_q * reads, na.rm = TRUE) / sum(reads[!is.na(mean_q)]),
+            `≥Q20` = sum(pct_q20 * reads) / sum(reads),
+            `≥Q30` = sum(pct_q30 * reads) / sum(reads), .groups = "drop") %>%
+  mutate(stage = factor(stage, levels = d$stage_order)) %>% arrange(stage)
+# N50 and medians from the pooled length x quality histograms
+pooled <- d$lenq %>% group_by(stage, length, q) %>% summarise(n = sum(n), .groups = "drop")
+wmed <- function(x, w) { o <- order(x); x <- x[o]; w <- w[o]; x[which(cumsum(w) >= sum(w) / 2)[1]] }
+n50 <- function(L, n) { o <- order(-L); L <- L[o]; b <- cumsum(as.numeric(L) * n[o]); L[which(b >= b[length(b)] / 2)[1]] }
+med <- pooled %>% group_by(stage) %>%
+  summarise(`Median length` = wmed(length, n), N50 = n50(length, n), `Median Q` = wmed(q, n) + 0.25, .groups = "drop")
+step <- left_join(step, med, by = "stage")
+step <- step %>% mutate(
+  `Reads kept vs previous` = pct(100 * Reads / lag(Reads)),
+  `Bases removed vs previous` = pct(100 * (1 - Bases / lag(Bases))))
+out <- step %>% transmute(Step = stage_labels[as.character(stage)],
+                          Reads = fmt(Reads), `Reads kept vs previous`,
+                          Bases = fmt(Bases), `Bases removed vs previous`,
+                          `Mean length` = fmt(`Mean length`, 1), `Median length` = fmt(`Median length`), N50 = fmt(N50),
+                          `Mean Q` = fmt(`Mean Q`, 1), `Median Q` = fmt(`Median Q`, 1),
+                          `Reads ≥Q20` = pct(`≥Q20`), `Reads ≥Q30` = pct(`≥Q30`))
+knitr::kable(out, align = "lrrrrrrrrrrr")
+```
+
+<small>Mean Q is each read's mean quality computed the way chopper computes it (average error probability, converted back to a Phred score); "Mean Q" in the table is the average of those per-read values. Median Q is accurate to ±0.25.</small>
+
+# Run time
+
+```{r timings, fig.height = 0.32 * max(8, if (!is.null(d$timings)) nrow(d$timings) else 8)}
+if (is.null(d$timings)) {
+  note("No timing file found (timings are recorded when the tutorial Rmd is rendered).")
+} else {
+  tm <- d$timings %>% mutate(chunk = factor(chunk, levels = rev(chunk)))
+  ggplot(tm, aes(seconds, chunk)) + geom_col(fill = ink, width = 0.7) +
+    geom_text(aes(label = ifelse(seconds >= 60, sprintf("%.1f min", seconds / 60), sprintf("%.0f s", seconds))),
+              hjust = -0.1, size = 3.3, colour = ink) +
+    scale_x_continuous(expand = expansion(mult = c(0, 0.15))) +
+    labs(x = "seconds", y = NULL,
+         title = sprintf("Time per step (total %d min %d s)", sum(tm$seconds) %/% 60, round(sum(tm$seconds) %% 60)))
+}
+```
+
+# Read length
+
+```{r length-hist, fig.height = 2.2 * ceiling(length(d$stage_order) / 2) + 0.6}
+lh <- pooled %>% group_by(stage, length) %>% summarise(n = sum(n), .groups = "drop") %>%
+  group_by(stage) %>%
+  filter(length <= wq(length, n, 0.995) * 1.3 | length <= 1000) %>% ungroup() %>%
+  mutate(Step = lab(stage))
+win <- bind_rows(
+  tibble(stage = c("demux", "chopper"), xmin = getp("chopper_minlen"), xmax = getp("chopper_maxlen"), what = "chopper length window"),
+  tibble(stage = c("primer_trimmed", "filtered"), xmin = getp("filt_minLen"), xmax = getp("filt_maxLen"), what = "filterAndTrim length window")
+) %>% filter(stage %in% d$stage_order, !is.na(xmin)) %>% mutate(Step = lab(stage))
+p <- ggplot(lh, aes(length, n)) +
+  geom_col(width = 1, fill = ink) +
+  facet_wrap(~Step, ncol = 2, scales = "free") +
+  labs(x = "read length (bp)", y = "reads",
+       title = "Read length distribution at each step",
+       subtitle = if (nrow(win)) "Orange lines: length limits used at that step" else NULL)
+if (nrow(win)) p <- p + geom_vline(data = win, aes(xintercept = xmin), colour = accent, linewidth = 0.7) +
+  geom_vline(data = win, aes(xintercept = xmax), colour = accent, linewidth = 0.7)
+p
+```
+
+# Read length vs quality
+
+```{r len-q, fig.height = 2.6 * ceiling(length(d$stage_order) / 2) + 0.6}
+lq <- pooled %>%
+  group_by(stage) %>%
+  filter(length <= wq(length, n, 0.995) * 1.3 | length <= 1000) %>%
+  mutate(lb = floor(length / 5) * 5, qb = floor(q)) %>%
+  group_by(stage, lb, qb) %>% summarise(n = sum(n), .groups = "drop") %>%
+  mutate(Step = lab(stage))
+qline <- tibble(stage = c("demux", "chopper"), q = getp("chopper_minq")) %>%
+  filter(stage %in% d$stage_order, !is.na(q)) %>% mutate(Step = lab(stage))
+p <- ggplot(lq, aes(lb + 2.5, qb + 0.5, fill = n)) +
+  geom_tile(width = 5, height = 1) +
+  scale_fill_viridis_c(trans = "log10", option = "mako", direction = -1, name = "reads") +
+  facet_wrap(~Step, ncol = 2, scales = "free_x") +
+  labs(x = "read length (bp)", y = "mean read quality (Q)",
+       title = "Read length vs mean read quality",
+       subtitle = if (nrow(qline)) "Orange line: chopper minimum quality" else NULL)
+if (nrow(qline)) p <- p + geom_hline(data = qline, aes(yintercept = q), colour = accent, linewidth = 0.7)
+p
+```
+
+# Choosing the chopper quality cutoff
+
+```{r q-curve, fig.height = 4.2}
+minlen <- getp("chopper_minlen"); maxlen <- getp("chopper_maxlen"); minq <- getp("chopper_minq")
+if ("demux" %in% d$stage_order) {
+  dm <- pooled %>% filter(stage == "demux")
+  inwin <- if (!is.na(minlen)) dm %>% filter(length >= minlen, length <= maxlen) else dm
+  qs <- seq(0, max(45, ceiling(max(dm$q))), by = 0.5)
+  curve <- tibble(q = qs, kept = vapply(qs, function(t) sum(inwin$n[inwin$q >= t]), numeric(1))) %>%
+    mutate(pct = 100 * kept / sum(dm$n))
+  L <- getp("filt_maxLen")
+  q10 <- if (!is.na(L)) -10 * log10(1 - 0.1^(1 / L)) else NA
+  p <- ggplot(curve, aes(q, pct)) + geom_line(colour = ink, linewidth = 1) +
+    labs(x = "chopper minimum mean quality (-q)", y = "% of demultiplexed reads kept",
+         title = "Reads kept at each quality cutoff",
+         subtitle = sprintf("Within the chopper length window%s",
+                            if (!is.na(minlen)) sprintf(" (%g–%g bp)", minlen, maxlen) else ""))
+  if (!is.na(minq)) {
+    kept_now <- curve$pct[which.min(abs(curve$q - minq))]
+    p <- p + geom_vline(xintercept = minq, colour = accent, linewidth = 0.8) +
+      annotate("label", x = minq, y = kept_now, label = sprintf("used: Q%g\n%.1f%% kept", minq, kept_now),
+               hjust = -0.1, size = 3.5, colour = accent)
+  }
+  if (!is.na(q10)) p <- p + geom_vline(xintercept = q10, colour = muted, linetype = "dashed") +
+    annotate("text", x = q10, y = 5, label = sprintf("Q%.1f: ≥10%% error-free\nreads at %g bp", q10, L),
+             hjust = 1.05, size = 3.2, colour = "grey40")
+  p
+} else note("No demultiplexed reads found.")
+```
+
+<small>The dashed line is the lowest mean quality at which at least 10% of reads of the longest length kept by filterAndTrim are expected to have no errors (DADA2 issue #759): Q = −10·log₁₀(1 − 0.1^(1/L)).</small>
+
+# Reorientation and demultiplexing
+
+```{r demux, results = "asis"}
+r <- d$reorient
+if (!is.null(r)) {
+  cat(sprintf("- Reads with the adapter construct: **%s (%s)**%s\n", fmt(r$with_adapters[1]), pct(r$with_adapters[2]),
+              if (!is.na(r$with_adapters[2]) && r$with_adapters[2] < 70) " <span class='flag'>below 70%</span>" else ""))
+  cat(sprintf("- Reverse-complemented to the same orientation: **%s (%s)** (about half is expected)\n",
+              fmt(r$revcomp[1]), pct(r$revcomp[2])))
+}
+reo_n <- tot$reads[tot$stage == "reoriented"]; dem_n <- tot$reads[tot$stage == "demux"]
+if (length(reo_n) && length(dem_n)) {
+  cls <- 100 * dem_n / reo_n
+  cat(sprintf("- Assigned to a barcode: **%s of %s reads (%s)**%s\n", fmt(dem_n), fmt(reo_n), pct(cls),
+              if (cls < 50) " <span class='flag'>under half: check the barcode file and arrangement</span>" else ""))
+}
+```
+
+```{r demux-plot, fig.height = 0.32 * max(6, n_samples) + 1}
+dm <- d$per_sample %>% filter(stage == "demux") %>%
+  mutate(label = sid(name), NTC = is_ntc(name))
+if (nrow(dm)) {
+  dm$label <- factor(dm$label, levels = rev(dm$label[order(dm$name)]))
+  ggplot(dm, aes(reads, label, fill = NTC)) + geom_col(width = 0.7) +
+    scale_fill_manual(values = c(`FALSE` = ink, `TRUE` = accent), labels = c("sample", "NTC"), name = NULL) +
+    scale_x_continuous(labels = scales::comma, expand = expansion(mult = c(0, 0.05))) +
+    labs(x = "reads after demultiplexing", y = NULL, title = "Reads per sample")
+}
+```
+
+# Reads through the pipeline, per sample
+
+```{r tracking}
+if (!is.null(d$track)) {
+  tr <- d$track
+  tr$Sample <- sid(tr$Sample)
+  tr$`% kept overall` <- pct(100 * tr$nonchim / tr$demux)
+  num_cols <- setdiff(names(tr), c("Sample", "% kept overall"))
+  tr[num_cols] <- lapply(tr[num_cols], fmt)
+  knitr::kable(tr, row.names = FALSE, align = c("l", rep("r", ncol(tr) - 1)))
+} else note("No tracking_reads.rds found (written at the end of the tutorial).")
+```
+
+# DADA2
+
+```{r dada2-summary, results = "asis"}
+if (!is.null(d$seqtab) && !is.null(d$seqtab_final)) {
+  cat(sprintf("- ASVs before chimera removal: **%d**; after: **%d** (%d removed as chimeras)\n",
+              ncol(d$seqtab), ncol(d$seqtab_final), ncol(d$seqtab) - ncol(d$seqtab_final)))
+  cat(sprintf("- Reads kept as non-chimeric: **%s**\n", pct(100 * sum(d$seqtab_final) / sum(d$seqtab))))
+  len <- nchar(colnames(d$seqtab_final))
+  cat(sprintf("- ASV lengths: %d–%d bp (median %g)\n", min(len), max(len), median(len)))
+} else note("No sequence tables found yet.")
+```
+
+```{r qual-profiles, results = "asis"}
+for (f in d$qual_png[file.exists(d$qual_png)]) {
+  cat(sprintf("\n**%s**\n\n", if (grepl("filt", basename(f))) "Quality profiles after filterAndTrim" else "Quality profiles before filterAndTrim"))
+  cat(sprintf("![](%s)\n\n", f))
+}
+```
+
+```{r error-plot, fig.height = 7}
+if (file.exists(d$err_plot)) {
+  print(readRDS(d$err_plot) + ggtitle("Learned error rates (points: observed; black: fitted; red: expected from quality scores)"))
+}
+```
+
+# Taxonomy
+
+```{r taxonomy}
+if (!is.null(d$tax) && !is.null(d$seqtab_final)) {
+  tx <- as.data.frame(d$tax)
+  abund <- colSums(d$seqtab_final)[rownames(tx)]
+  rk <- data.frame(Rank = colnames(tx),
+                   `ASVs assigned` = vapply(tx, function(x) pct(100 * mean(!is.na(x))), ""),
+                   `Reads assigned` = vapply(tx, function(x) pct(100 * sum(abund[!is.na(x)]) / sum(abund)), ""),
+                   check.names = FALSE)
+  knitr::kable(rk, row.names = FALSE, align = "lrr")
+} else note("No taxonomy table found yet.")
+```
+
+```{r top-taxa, fig.height = 5}
+if (!is.null(d$tax) && !is.null(d$seqtab_final)) {
+  tx <- as.data.frame(d$tax, stringsAsFactors = FALSE)
+  genus <- ifelse(is.na(tx$Genus), paste0("Unassigned ", ifelse(is.na(tx$Family), "", paste0("(", tx$Family, ")"))), tx$Genus)
+  m <- d$seqtab_final[, rownames(tx), drop = FALSE]
+  agg <- t(rowsum(t(m), genus))
+  rel <- sweep(agg, 1, pmax(rowSums(agg), 1), "/") * 100
+  keep <- names(sort(colSums(agg), decreasing = TRUE))[seq_len(min(12, ncol(agg)))]
+  other <- if (ncol(rel) > length(keep)) rowSums(rel[, setdiff(colnames(rel), keep), drop = FALSE]) else NULL
+  df <- as.data.frame(cbind(rel[, keep, drop = FALSE], Other = other)) %>%
+    mutate(Sample = sid(rownames(rel))) %>% pivot_longer(-Sample, names_to = "Genus", values_to = "pct") %>%
+    mutate(Genus = factor(Genus, levels = c(keep, "Other")),
+           Sample = factor(Sample, levels = rev(sid(sort(rownames(rel))))))
+  ggplot(df, aes(pct, Sample, fill = Genus)) + geom_col(width = 0.75) +
+    scale_fill_manual(values = c(colorRampPalette(c("#1B4F72", "#2E86C1", "#48C9B0", "#F4D03F", "#E67E22", "#922B21"))(length(keep)),
+                                 if (!is.null(other)) "#D5D8DC")) +
+    labs(x = "% of reads", y = NULL, fill = NULL, title = "Most abundant genera per sample")
+}
+```
+
+# Negative controls
+
+```{r ntc}
+ntc <- names(sample_ids)[is_ntc(names(sample_ids))]
+if (!length(ntc)) {
+  note("No sample IDs look like negative controls (NTC, blank, negative).")
+} else {
+  rows <- lapply(ntc, function(bc) {
+    dem <- d$per_sample$reads[d$per_sample$stage == "demux" & d$per_sample$name == bc]
+    fin <- if (!is.null(d$seqtab_final) && bc %in% rownames(d$seqtab_final)) d$seqtab_final[bc, ] else numeric(0)
+    data.frame(Sample = sid(bc), `Demultiplexed reads` = fmt(if (length(dem)) dem else 0),
+               `Final reads` = fmt(sum(fin)), ASVs = sum(fin > 0),
+               `% of median sample` = if (!is.null(d$seqtab_final)) pct(100 * sum(fin) / median(rowSums(d$seqtab_final)[!rownames(d$seqtab_final) %in% ntc])) else "",
+               check.names = FALSE)
+  })
+  knitr::kable(do.call(rbind, rows), row.names = FALSE, align = "lrrrr")
+}
+```
+
+# Settings and versions
+
+```{r info, comment = ""}
+if (length(d$info$lines)) cat(d$info$lines, sep = "\n") else note("No run_info.txt found.")
+```

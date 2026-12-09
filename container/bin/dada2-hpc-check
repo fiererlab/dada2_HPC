@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Self-test: confirms every tool runs and every R package loads, and prints
+# their versions. Exits non-zero if anything fails.
+#   apptainer exec --cleanenv dada2-hpc.sif dada2-hpc-check
+
+set -uo pipefail
+
+status=0
+
+echo "dada2-hpc image version: ${DADA2_HPC_VERSION:-unknown}"
+echo "Bioconductor: ${BIOC_VERSION:-unknown}   CRAN snapshot: ${CRAN_SNAPSHOT:-unknown}"
+echo
+
+check() {
+  local name="$1"; shift
+  local out
+  if out="$("$@" 2>&1)"; then
+    printf '%-12s %s\n' "${name}" "$(printf '%s\n' "${out}" | grep -m1 -v '^[[:space:]]*$')"
+  else
+    printf '%-12s FAILED: %s\n' "${name}" "$(printf '%s\n' "${out}" | tail -n1)"
+    status=1
+  fi
+}
+
+echo "== Command-line tools =="
+check R        R --version
+check cutadapt cutadapt --version
+check chopper  chopper --version
+check NanoPlot NanoPlot --version
+check dorado   /opt/dorado/bin/dorado --version
+check seqkit   seqkit version
+check pigz     pigz --version
+check python3  /usr/bin/python3 --version
+check matplotlib /usr/bin/python3 -c 'import matplotlib; print(matplotlib.__version__)'
+check find_illumina_adapters.py /usr/bin/python3 "${DADA2_HPC_HOME:-/opt/dada2-hpc}/scripts/find_illumina_adapters.py" --help
+check readstats /usr/bin/python3 "${DADA2_HPC_HOME:-/opt/dada2-hpc}/scripts/dada2hpc_readstats.py" --help
+echo
+
+echo "== R packages =="
+# --no-init-file skips a personal ~/.Rprofile but keeps the image's site
+# settings (including the R_LIBS_USER isolation), i.e. what the pipeline sees.
+# shellcheck disable=SC2016  # the R code is single-quoted on purpose
+check helpers  Rscript --no-init-file -e 'source(file.path(Sys.getenv("DADA2_HPC_HOME", "/opt/dada2-hpc"), "R", "dada2hpc_helpers.R")); cat("dada2hpc_helpers.R loads;", length(dada2hpc_presets), "amplicon presets\n")'
+echo
+# shellcheck disable=SC2016  # the R code is single-quoted on purpose
+if ! Rscript --no-init-file -e '
+  spec <- read.table(file.path(Sys.getenv("DADA2_HPC_HOME", "/opt/dada2-hpc"), "r_packages.txt"),
+                     comment.char = "#", col.names = c("source", "package"))
+  bad <- character(0)
+  for (p in spec$package) {
+    ok <- suppressPackageStartupMessages(requireNamespace(p, quietly = TRUE))
+    if (ok) cat(sprintf("%-11s%s\n", p, as.character(packageVersion(p))))
+    else { cat(sprintf("%-11sFAILED to load\n", p)); bad <- c(bad, p) }
+  }
+  cat(sprintf("%-11s%s\n", "(libPaths)", paste(.libPaths(), collapse = " ")))
+  if (length(bad)) quit(status = 1)
+'; then
+  status=1
+fi
+echo
+
+if [[ ${status} -eq 0 ]]; then
+  echo "All checks passed."
+else
+  echo "One or more checks FAILED." >&2
+fi
+exit "${status}"

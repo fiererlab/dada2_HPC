@@ -1,0 +1,19 @@
+# R packages baked into the image. One per line: <source> <package>
+# Read by install_r_packages.R (build) and dada2-hpc-check (self-test).
+bioc dada2
+bioc ShortRead
+bioc Biostrings
+cran dplyr
+cran tidyr
+cran Hmisc
+cran ggplot2
+cran plotly
+cran rlang
+cran R.utils
+cran tibble
+cran microseq
+cran readxl
+cran writexl
+cran yaml
+cran rmarkdown
+cran knitr

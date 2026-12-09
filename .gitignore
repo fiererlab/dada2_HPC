@@ -1,0 +1,46 @@
+# Sequencing data and pipeline outputs: never commit these
+*.fastq
+*.fastq.gz
+*.fq
+*.fq.gz
+*.bam
+*.pod5
+output*/
+figure*/
+chunk_timings_*.tsv
+asv_comparison.tsv
+nbases_test.tsv
+render_*.log
+old_pipeline_results/
+
+# Rendered tutorial output
+tutorials/*.md
+!tutorials/README.md
+tutorials/*.html
+*_files/
+
+# Taxonomy databases (large; distributed separately)
+*.fa
+*.fa.gz
+*.fasta
+*.fasta.gz
+silva*
+*.rds
+
+# Container images
+*.sif
+*.sif.partial
+
+# Barcode maps belong with each project, not the code
+*.xlsx
+
+# Python / R / editor clutter
+__pycache__/
+*.pyc
+.Rhistory
+.RData
+.Rproj.user/
+*.Rproj
+.DS_Store
+.vscode/
+.idea/
