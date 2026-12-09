@@ -13,7 +13,7 @@ The Fierer Lab's DADA2 amplicon pipeline, packaged as a single container that ru
 |---|---|
 | `container/` | Image definition (`Dockerfile`), pinned tool environments, R package list, self-test (`dada2-hpc-check`), scripts (`find_illumina_adapters.py`, `dada2hpc_readstats.py`) |
 | `R/` | `dada2hpc_helpers.R` (shared functions used by the tutorials and the batch pipeline), `dada2hpc_report.R` + `qc_report.Rmd` (end-of-run HTML report) |
-| `tutorials/` | Zymo 16S test (Version A: original pipeline; Version B: faster, same results), `compare_runs.R`, `test_learnerrors_nbases.R` |
+| `tutorials/` | Zymo 16S test (Version A: original pipeline; Version B: faster, same results), `compare_runs.R`, `compare_timings.R`, `test_learnerrors_nbases.R` |
 | `curc/` | `install_dada2_hpc.sh`: per-user install of the image on Alpine; `zymo_test.sbatch`: Zymo test job (one `acpu` node) |
 | `.github/workflows/` | Builds the image and publishes it to `ghcr.io/fiererlab/dada2-hpc` |
 
