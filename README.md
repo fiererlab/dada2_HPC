@@ -1,6 +1,6 @@
 # dada2_HPC
 
-The Fierer Lab's DADA2 amplicon pipeline, packaged as a single container that runs on CU Boulder's Alpine cluster (CURC), on a laptop with Docker, and on other systems.
+The Fierer Lab's DADA2 amplicon pipeline, packaged as a single container that runs on CU Boulder's Alpine cluster (CURC), on a local computer with Docker, and on other systems.
 
 - **ONT MinION** data (16S, ITS, trnL, CO1): in progress.
 - **Illumina** data: planned, as a setting in the same pipeline (`platform: Illumina`), based on the lab's existing Illumina DADA2 tutorial.
