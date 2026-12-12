@@ -4,7 +4,7 @@
 #
 #   sbatch zymo_test.sbatch                         # A and B, in /projects/$USER/zymo_test
 #   sbatch zymo_test.sbatch /path/to/folder         # or another folder
-#   VERSIONS="B_improved" sbatch zymo_test.sbatch   # only one version
+#   sbatch --export=ALL,VERSIONS=B_improved zymo_test.sbatch   # only one version
 #
 # Check first, on a login node (seconds, nothing submitted):
 #   bash zymo_test.sbatch /path/to/folder
@@ -12,8 +12,9 @@
 # The folder must contain: sup_calls.fastq.gz, barcode_map.xlsx, and the two
 # taxonomy files (default SILVA 138.1 names; others via TAX_TRAIN= and
 # TAX_SPECIES=, as file names in the folder or full paths), e.g.
-#   VERSIONS=B_improved TAX_TRAIN=silva_nr99_v138.2_toGenus_trainset.fa.gz \
-#     TAX_SPECIES=silva_v138.2_assignSpecies.fa.gz sbatch zymo_test.sbatch /path/to/folder
+#   sbatch --export=ALL,VERSIONS=B_improved,TAX_TRAIN=silva_nr99_v138.2_toGenus_trainset.fa.gz,TAX_SPECIES=silva_v138.2_assignSpecies.fa.gz \
+#     zymo_test.sbatch /path/to/folder
+# (CURC's sbatch does not pass your shell's variables into the job; use --export.)
 # The tutorial Rmds and Version A's barcode_arrangement_16S.toml are copied
 # from the repo clone (/projects/$USER/dada2_HPC) if they aren't there.
 #
@@ -93,7 +94,12 @@ if (( ${#problems[@]} )); then
 fi
 if [[ -z "${SLURM_JOB_ID:-}" ]]; then
   echo "All checks passed for ${WORK} (versions: ${VERSIONS}; taxonomy: ${TAX_TRAIN}, ${TAX_SPECIES})."
-  echo "Submit with:  cd ${WORK} && sbatch ${BASH_SOURCE[0]} ${WORK}"
+  # CURC's sbatch doesn't pass your shell's variables into the job, so the
+  # settings are spelled out with --export.
+  echo "Submit with:"
+  echo "  cd ${WORK} && sbatch --export=ALL,VERSIONS=\"${VERSIONS}\",TAX_TRAIN=${TAX_TRAIN},TAX_SPECIES=${TAX_SPECIES} \\"
+  echo "    ${BASH_SOURCE[0]} ${WORK}"
+  echo "(add --cpus-per-task=N --mem=XG --time=HH:MM:SS after sbatch to change the resources)"
   exit 0
 fi
 # -----------------------------------------------------------------------------
