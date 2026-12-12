@@ -6,11 +6,16 @@
 #   sbatch zymo_test.sbatch /path/to/folder         # or another folder
 #   VERSIONS="B_improved" sbatch zymo_test.sbatch   # only one version
 #
-# The folder must contain: sup_calls.fastq.gz, barcode_map.xlsx,
-# silva_nr99_v138.1_train_set.fa.gz, silva_species_assignment_v138.1.fa.gz,
-# and for Version A barcode_arrangement_16S.toml. Tutorial Rmds are copied
-# from the image if they aren't there; helpers, report and scripts come from
-# the image.
+# Check first, on a login node (seconds, nothing submitted):
+#   bash zymo_test.sbatch /path/to/folder
+#
+# The folder must contain: sup_calls.fastq.gz, barcode_map.xlsx, and the two
+# taxonomy files (default SILVA 138.1 names; others via TAX_TRAIN= and
+# TAX_SPECIES=, as file names in the folder or full paths), e.g.
+#   VERSIONS=B_improved TAX_TRAIN=silva_nr99_v138.2_toGenus_trainset.fa.gz \
+#     TAX_SPECIES=silva_v138.2_assignSpecies.fa.gz sbatch zymo_test.sbatch /path/to/folder
+# The tutorial Rmds and Version A's barcode_arrangement_16S.toml are copied
+# from the repo clone (/projects/$USER/dada2_HPC) if they aren't there.
 #
 # Optional: to compare with your local run, copy its timing files into
 #   <folder>/local_timings/chunk_timings_output_A.tsv and ..._output_B.tsv
@@ -20,7 +25,8 @@
 # shows time and peak memory per version, and  seff <jobid>  the whole job.
 #
 # Outputs in the folder: output_A/, output_B/ (each with dada2_report.html),
-# chunk_timings_output_A.tsv, chunk_timings_output_B.tsv, timing_comparison.tsv,
+# chunk_timings_output_{A,B}.tsv, timing_comparison.tsv, resources_output_{A,B}.tsv
+# (memory/disk samples every 15 s), chunk_resources_output_{A,B}.tsv (per step),
 # slurm_steps.tsv, and the job log dada2_zymo_test_<jobid>.log.
 
 #SBATCH --job-name=dada2_zymo_test
@@ -38,20 +44,59 @@ set -euo pipefail
 WORK="${1:-/projects/${USER}/zymo_test}"
 SIF="${SIF:-/projects/${USER}/containers/dada2-hpc_current.sif}"
 VERSIONS="${VERSIONS:-A_baseline B_improved}"
-CORES="${SLURM_CPUS_PER_TASK}"
-# Scripts and tutorials: from your clone of the repo if it's there (so fixes
-# work before the image is rebuilt), otherwise from the image.
+# Taxonomy databases: file names in the folder, or full paths
+TAX_TRAIN="${TAX_TRAIN:-silva_nr99_v138.1_train_set.fa.gz}"
+TAX_SPECIES="${TAX_SPECIES:-silva_species_assignment_v138.1.fa.gz}"
+CORES="${SLURM_CPUS_PER_TASK:-0}"
+# Scripts, tutorials and the TOML template come from your clone of the repo
+# (so fixes work before the image is rebuilt).
 REPO="${REPO:-/projects/${USER}/dada2_HPC}"
-if [[ -f "${REPO}/tutorials/compare_timings.R" ]]; then TUT="${REPO}/tutorials"; else TUT="/opt/dada2-hpc/tutorials"; fi
+TUT="${REPO}/tutorials"
+MONITOR="${REPO}/curc/resource_monitor.sh"
 
-[[ -d "${WORK}" ]] || { echo "No such folder: ${WORK}" >&2; exit 1; }
-[[ -f "${SIF}" ]]  || { echo "No image at ${SIF}; run curc/install_dada2_hpc.sh first" >&2; exit 1; }
-for f in sup_calls.fastq.gz barcode_map.xlsx silva_nr99_v138.1_train_set.fa.gz silva_species_assignment_v138.1.fa.gz; do
-  [[ -f "${WORK}/${f}" ]] || { echo "Missing ${WORK}/${f}" >&2; exit 1; }
-done
-if [[ " ${VERSIONS} " == *" A_baseline "* && ! -f "${WORK}/barcode_arrangement_16S.toml" ]]; then
-  echo "Missing ${WORK}/barcode_arrangement_16S.toml (needed by Version A)" >&2; exit 1
+# ---- Checks: all problems are listed at once. Run  bash zymo_test.sbatch [folder]
+# on a login node to do only these checks, before waiting in the queue.
+problems=()
+[[ -f "${MONITOR}" && -f "${TUT}/chunk_resources.R" ]] \
+  || problems+=("Repo clone missing or out of date at ${REPO}: cd there and git pull (or git clone it)")
+[[ -f "${SIF}" ]] || problems+=("No image at ${SIF}: run curc/install_dada2_hpc.sh first")
+if [[ ! -d "${WORK}" ]]; then
+  problems+=("No such folder: ${WORK}")
+else
+  for f in sup_calls.fastq.gz barcode_map.xlsx "${TAX_TRAIN}" "${TAX_SPECIES}"; do
+    [[ ${f} == /* ]] && path="${f}" || path="${WORK}/${f}"
+    if [[ -L "${path}" && ! -e "${path}" ]]; then
+      problems+=("${path} is a link to a file that doesn't exist: $(readlink "${path}")")
+    elif [[ ! -f "${path}" ]]; then
+      problems+=("Missing ${path}")
+    elif [[ ! -s "${path}" ]]; then
+      problems+=("${path} is empty (incomplete copy?)")
+    fi
+  done
+  # Version A's dorado TOML template: copied from the repo if not there
+  if [[ " ${VERSIONS} " == *" A_baseline "* ]]; then
+    toml="${WORK}/barcode_arrangement_16S.toml"
+    [[ -L "${toml}" && ! -e "${toml}" ]] && rm -f "${toml}"   # broken link
+    if [[ ! -f "${toml}" ]]; then
+      if [[ -f "${TUT}/barcode_arrangement_16S.toml" ]]; then
+        cp "${TUT}/barcode_arrangement_16S.toml" "${toml}" && echo "Copied barcode_arrangement_16S.toml from ${TUT}"
+      else
+        problems+=("Missing ${toml} (needed by Version A), and no copy in ${TUT}")
+      fi
+    fi
+  fi
 fi
+if (( ${#problems[@]} )); then
+  echo "Can't run:" >&2
+  printf '  - %s\n' "${problems[@]}" >&2
+  exit 1
+fi
+if [[ -z "${SLURM_JOB_ID:-}" ]]; then
+  echo "All checks passed for ${WORK} (versions: ${VERSIONS}; taxonomy: ${TAX_TRAIN}, ${TAX_SPECIES})."
+  echo "Submit with:  cd ${WORK} && sbatch ${BASH_SOURCE[0]} ${WORK}"
+  exit 0
+fi
+# -----------------------------------------------------------------------------
 
 cd "${WORK}"
 
@@ -71,13 +116,18 @@ echo "Image: ${SIF} -> $(readlink -f "${SIF}")"
 # shellcheck disable=SC2016  # expands inside the container, on purpose
 run_in_image sh -c 'echo "Image version: ${DADA2_HPC_VERSION:-unknown}"'
 echo "Folder: ${WORK}   Versions: ${VERSIONS}   Scripts: ${TUT}"
+echo "Taxonomy: ${TAX_TRAIN} / ${TAX_SPECIES}"
 
 for v in ${VERSIONS}; do
   rmd="dada2_ONT_16S_zymo_${v}.Rmd"
-  [[ -f "${rmd}" ]] || run_in_image cp "${TUT}/${rmd}" .
+  [[ -f "${rmd}" ]] || cp "${TUT}/${rmd}" .
   echo
   echo "=== Version ${v}: started $(date +%T)"
   t0=$(date +%s)
+  # Memory and disk sampler for this version (host side; stopped below)
+  out_dir="output_${v:0:1}"
+  bash "${MONITOR}" "resources_${out_dir}.tsv" "${WORK}/${out_dir}" 15 4 &
+  mon_pid=$!
   # Own Slurm step per version (named after it) for per-version sacct stats.
   # srun does not inherit --cpus-per-task, so pass it.
   srun --ntasks=1 --cpus-per-task="${CORES}" --job-name="zymo_${v}" \
@@ -86,7 +136,8 @@ for v in ${VERSIONS}; do
       --bind /projects,"/scratch/alpine/${USER}" \
       --pwd "${WORK}" \
       "${SIF}" \
-      Rscript -e "rmarkdown::render('${rmd}', params = list(work_dir = '${WORK}'))"
+      Rscript -e "rmarkdown::render('${rmd}', params = list(work_dir = '${WORK}', tax_train = '${TAX_TRAIN}', tax_species = '${TAX_SPECIES}'))"
+  kill "${mon_pid}" 2>/dev/null || true
   echo "=== Version ${v}: finished $(date +%T), $(( ($(date +%s) - t0) / 60 )) min $(( ($(date +%s) - t0) % 60 )) s"
 done
 
@@ -115,6 +166,15 @@ done
 if (( ${#timing_args[@]} )); then
   run_in_image Rscript "${TUT}/compare_timings.R" "${timing_args[@]}" || true
 fi
+
+echo
+echo "################ Memory and disk per step ################"
+for v in A B; do
+  if [[ -f chunk_timings_output_${v}.tsv && -f resources_output_${v}.tsv ]]; then
+    echo; echo "--- Version ${v}"
+    run_in_image Rscript "${TUT}/chunk_resources.R" "chunk_timings_output_${v}.tsv" "resources_output_${v}.tsv" || true
+  fi
+done
 
 echo
 echo "################ Slurm steps (time, peak memory) ################"

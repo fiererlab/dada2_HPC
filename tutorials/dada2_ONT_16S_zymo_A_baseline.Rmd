@@ -4,6 +4,8 @@ output:
   github_document: default
 params:
   work_dir: "/home/rstudio/zymo"
+  tax_train: "silva_nr99_v138.1_train_set.fa.gz"          # file in work_dir, or a full path
+  tax_species: "silva_species_assignment_v138.1.fa.gz"   # file in work_dir, or a full path
   out_name: "output_A"
 ---
 
@@ -63,8 +65,14 @@ work.fp       <- params$work_dir                                       # folder 
 data.fp       <- file.path(work.fp, "sup_calls.fastq.gz")             # SUP basecalls, one file
 barcode.file  <- file.path(work.fp, "barcode_map.xlsx")               # .xlsx or .csv; barcode + sample ID
 toml.template <- file.path(work.fp, "barcode_arrangement_16S.toml")   # last_index is set automatically
-silva.train   <- file.path(work.fp, "silva_nr99_v138.1_train_set.fa.gz")
-silva.species <- file.path(work.fp, "silva_species_assignment_v138.1.fa.gz")
+# Taxonomy databases: render params tax_train / tax_species (a file name in
+# work_dir, or a full path); defaults are the SILVA 138.1 files of the tutorial
+.in_work <- function(x, default) {
+  if (is.null(x) || !nzchar(x)) x <- default
+  if (startsWith(x, "/")) x else file.path(work.fp, x)
+}
+silva.train   <- .in_work(params$tax_train,   "silva_nr99_v138.1_train_set.fa.gz")
+silva.species <- .in_work(params$tax_species, "silva_species_assignment_v138.1.fa.gz")
 project.fp    <- file.path(work.fp, params$out_name)                  # all output goes here
 
 # Primers (16S: 515f / 806Br)
